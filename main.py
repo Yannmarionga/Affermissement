@@ -9,9 +9,8 @@ from typing import List, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Form, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
@@ -570,90 +569,3 @@ def inscrire_membre(membre: schemas.MembreCreate, db: Session = Depends(database
 @app.get("/api/communaute/membres", response_model=List[schemas.MembreResponse])
 def lister_tous_les_membres(db: Session = Depends(database.get_db)):
     return db.query(models.MembreDB).all()
-
-
-@app.get("/admin/formulaire", response_class=HTMLResponse)
-def afficher_formulaire_membre():
-    return """
-    <!DOCTYPE html>
-    <html lang="fr">
-    <head>
-        <meta charset="UTF-8">
-        <title>Enregistrement - Affermissement</title>
-        <style>
-            body { background-color: #0F141C; color: white; font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-            .card { background-color: #1E293B; padding: 30px; border-radius: 12px; width: 380px; box-shadow: 0 4px 15px rgba(0,0,0,0.4); }
-            h2 { text-align: center; color: #3B82F6; margin-bottom: 20px; }
-            label { display: block; margin-bottom: 8px; font-size: 14px; color: #94A3B8; }
-            input { width: 100%; padding: 12px; margin-bottom: 16px; background-color: #0F141C; border: 1px solid #334155; border-radius: 8px; color: white; box-sizing: border-box; font-size: 14px; }
-            input:focus { outline: none; border-color: #2563EB; }
-            button { width: 100%; padding: 12px; background-color: #2563EB; border: none; border-radius: 8px; color: white; font-weight: bold; cursor: pointer; font-size: 15px; }
-            button:hover { background-color: #1D4ED8; }
-        </style>
-    </head>
-    <body>
-        <div class="card">
-            <h2>Gestion des Membres</h2>
-            <form action="/admin/ajouter-membre" method="post">
-                <label>Nom et Prénom</label>
-                <input type="text" name="nom" placeholder="Ex: Jean Dupont" required>
-
-                <label>Numéro de Téléphone</label>
-                <input type="text" name="telephone" placeholder="Ex: +243..." required>
-
-                <label>Bloc</label>
-                <input type="text" name="bloc" placeholder="Ex: QUARTIER MISSION" required>
-
-                <button type="submit">Enregistrer et Générer les Accès</button>
-            </form>
-        </div>
-    </body>
-    </html>
-    """
-
-
-@app.post("/admin/ajouter-membre", response_class=HTMLResponse)
-def inserer_membre_depuis_formulaire(
-    nom: str = Form(...),
-    telephone: str = Form(...),
-    bloc: str = Form(...),
-    db: Session = Depends(database.get_db),
-):
-    data = _creer_membre_et_acces(db=db, nom=nom, telephone=telephone, bloc=bloc)
-    bloc_clean = data["bloc"]
-    username_genere = data["username"]
-    mot_de_passe_temporaire = data["temp_password"]
-
-    return f"""
-    <!DOCTYPE html>
-    <html lang="fr">
-    <head>
-        <meta charset="UTF-8">
-        <title>Succès - Affermissement</title>
-        <style>
-            body {{ background-color: #0F141C; color: white; font-family: Arial, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }}
-            .card {{ background-color: #1E293B; padding: 30px; border-radius: 12px; width: 420px; box-shadow: 0 4px 15px rgba(0,0,0,0.4); text-align: center; }}
-            h2 {{ color: #22C55E; margin-bottom: 10px; }}
-            p {{ color: #94A3B8; font-size: 14px; line-height: 1.5; }}
-            .box {{ background-color: #0F141C; padding: 15px; border-radius: 8px; margin: 20px 0; text-align: left; border: 1px solid #334155; }}
-            .box p {{ color: white; margin: 8px 0; }}
-            a {{ display: inline-block; margin-top: 10px; color: #3B82F6; text-decoration: none; font-weight: bold; }}
-            a:hover {{ text-decoration: underline; }}
-        </style>
-    </head>
-    <body>
-        <div class="card">
-            <h2>Membre Enregistré !</h2>
-            <p>Le membre a été ajouté à la base de données et ses accès ont été créés automatiquement.</p>
-            <div class="box">
-                <p><strong>Nom :</strong> {nom}</p>
-                <p><strong>Bloc :</strong> {bloc_clean}</p>
-                <hr style="border:0; border-top:1px solid #334155; margin:10px 0;">
-                <p><strong>Identifiant :</strong> <span style="color:#3B82F6;">{username_genere}</span></p>
-                <p><strong>Mot de passe :</strong> <span style="color:#22C55E;">{mot_de_passe_temporaire}</span></p>
-            </div>
-            <a href="/admin/formulaire">← Enregistrer un autre membre</a>
-        </div>
-    </body>
-    </html>
-    """
