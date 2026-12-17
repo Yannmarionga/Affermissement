@@ -1,20 +1,36 @@
 import os
-import secrets
-from datetime import datetime, timezone
-from sqlalchemy import Column, DateTime, Integer, String, create_engine
+from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DEFAULT_SQLITE_PATH = (
-    "/tmp/affermissement_serveur.db"
-    if os.getenv("VERCEL")
-    else "./affermissement_serveur.db"
+raw_url = (os.getenv("DATABASE_URL") or "").strip()
+
+if raw_url:
+    DATABASE_URL = (
+        raw_url.replace("postgres://", "postgresql://", 1)
+        if raw_url.startswith("postgres://")
+        else raw_url
+    )
+elif os.getenv("VERCEL") or os.path.exists("/tmp"):
+    DATABASE_URL = "sqlite:////tmp/affermissement_serveur.db"
+else:
+    DATABASE_URL = "sqlite:///./affermissement_serveur.db"
+
+connect_args = (
+    {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 )
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_SQLITE_PATH}").strip()
 
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=connect_args,
+    pool_pre_ping=True,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
