@@ -1,9 +1,8 @@
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from fastapi import Depends, FastAPI
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
 
 import database
 import models
@@ -40,7 +39,11 @@ def root():
     }
 
 
-@app.get("/test-db")
-def test_db(db: Session = Depends(database.get_db)):
-    count = db.query(models.UserDB).count()
-    return {"status": "ok", "users_count": count}
+@app.get("/test-sessionlocal")
+def test_sessionlocal():
+    db = database.SessionLocal()
+    try:
+        count = db.query(models.UserDB).count()
+        return {"status": "ok", "users_count": count}
+    finally:
+        db.close()
