@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 import re
 import secrets
@@ -12,7 +14,6 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
 import database
@@ -43,8 +44,25 @@ BLOCS_PAR_DEFAUT = [
     "KIKULA",
 ]
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 STARTUP_INIT_ERROR: Optional[str] = None
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_hex(8)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000
+    ).hex()
+    return f"{salt}${digest}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt, digest = stored_hash.split("$", 1)
+    computed = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000
+    ).hex()
+    return hmac.compare_digest(computed, digest)
 
 
 def _parse_amount(montant_str: str) -> float:
@@ -137,11 +155,14 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
                 db.add(
                     models.UserDB(
                         username=existant.identifiant_bloc,
-                        password_hash=pwd_context.hash(existant.code_acces),
+                        password_hash=_hash_password(existant.code_acces),
                         role=existant.nom_bloc,
                     )
                 )
-                db.commit()
+            else:
+                user_bloc.password_hash = _hash_password(existant.code_acces)
+                user_bloc.role = existant.nom_bloc
+            db.commit()
             return {
                 "id": existant.id,
                 "nom_bloc": existant.nom_bloc,
@@ -179,7 +200,7 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
             db.add(
                 models.UserDB(
                     username=identifiant,
-                    password_hash=pwd_context.hash(code_acces),
+                    password_hash=_hash_password(code_acces),
                     role=bloc_clean,
                 )
             )
@@ -232,7 +253,7 @@ def _creer_membre_et_acces(
     if not existant_user:
         nouvel_utilisateur = models.UserDB(
             username=username_genere,
-            password_hash=pwd_context.hash(mot_de_passe_temporaire),
+            password_hash=_hash_password(mot_de_passe_temporaire),
             role=bloc_clean,
         )
         db.add(nouvel_utilisateur)
@@ -268,7 +289,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="API Backend - Affermissement App",
     description="Serveur central de gestion des visites, paiements, blocs et membres",
-    version="1.2.0",
+    version="1.2.1",
     lifespan=lifespan,
 )
 
@@ -302,7 +323,7 @@ def login(credentials: schemas.LoginRequest, db: Session = Depends(database.get_
         .filter(models.UserDB.username == username_clean)
         .first()
     )
-    if not user or not pwd_context.verify(password_clean, user.password_hash):
+    if not user or not _verify_password(password_clean, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Identifiant ou mot de passe incorrect",
