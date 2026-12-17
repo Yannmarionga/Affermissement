@@ -20,8 +20,18 @@ from database import SessionLocal, engine, get_db
 
 load_dotenv()
 
-PAWAPAY_BASE_URL = os.getenv("PAWAPAY_BASE_URL", "https://api.pawapay.io").rstrip("/")
-PAWAPAY_API_TOKEN = os.getenv("PAWAPAY_API_TOKEN", "").strip()
+PAWAPAY_BASE_URL = (
+    os.getenv("PAWAPAY_BASE_URL")
+    or os.getenv("PAWAPAY_API_URL")
+    or "https://api.pawapay.io"
+).strip().rstrip("/")
+
+PAWAPAY_API_TOKEN = (
+    os.getenv("PAWAPAY_API_TOKEN")
+    or os.getenv("PAWAPAY_API_KEY")
+    or ""
+).strip()
+
 PAWAPAY_DEFAULT_CORRESPONDENT = os.getenv("PAWAPAY_DEFAULT_CORRESPONDENT", "").strip()
 
 BLOCS_PAR_DEFAUT = [
