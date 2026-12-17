@@ -15,9 +15,9 @@ from fastapi.responses import HTMLResponse
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
+import database
 import models
 import schemas
-from database import SessionLocal, engine, get_db
 
 load_dotenv()
 
@@ -196,7 +196,7 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
         "id": 0,
         "nom_bloc": bloc_clean,
         "identifiant_bloc": f"{_code_court_bloc(bloc_clean)}_BLC",
-        "code_acces": "VILLE2026",
+        "code_acces": secrets.token_hex(4).upper(),
     }
 
 
@@ -222,7 +222,7 @@ def _creer_membre_et_acces(
 
     code = _code_court_bloc(bloc_clean)
     username_genere = f"{code}_M{nouveau_membre.id:03d}"
-    mot_de_passe_temporaire = "Affermissement2026"
+    mot_de_passe_temporaire = f"AFF-{secrets.token_hex(3).upper()}"
 
     existant_user = (
         db.query(models.UserDB)
@@ -256,23 +256,8 @@ def _creer_membre_et_acces(
 async def lifespan(app: FastAPI):
     global STARTUP_INIT_ERROR
     try:
-        models.Base.metadata.create_all(bind=engine)
-        with SessionLocal() as db:
-            user = (
-                db.query(models.UserDB)
-                .filter(models.UserDB.username == "VILLE3")
-                .first()
-            )
-            if not user:
-                db.add(
-                    models.UserDB(
-                        username="VILLE3",
-                        password_hash=pwd_context.hash("VILLE2026"),
-                        role="VILLE3",
-                    )
-                )
-                db.commit()
-
+        models.Base.metadata.create_all(bind=database.engine)
+        with database.SessionLocal() as db:
             for nom_bloc in BLOCS_PAR_DEFAUT:
                 _creer_ou_recuperer_bloc(db, nom_bloc)
     except Exception:
@@ -307,9 +292,8 @@ def read_root():
     }
 
 
-# 1. Authentification
 @app.post("/api/login", response_model=schemas.LoginResponse)
-def login(credentials: schemas.LoginRequest, db: Session = Depends(get_db)):
+def login(credentials: schemas.LoginRequest, db: Session = Depends(database.get_db)):
     username_clean = credentials.username.strip().upper()
     password_clean = credentials.password.strip()
 
@@ -330,9 +314,8 @@ def login(credentials: schemas.LoginRequest, db: Session = Depends(get_db)):
     }
 
 
-# 2. Gestion des Visites
 @app.get("/api/visites/{bloc}", response_model=List[schemas.VisiteResponse])
-def obtenir_visites_par_bloc(bloc: str, db: Session = Depends(get_db)):
+def obtenir_visites_par_bloc(bloc: str, db: Session = Depends(database.get_db)):
     if bloc.upper() == "ALL":
         return db.query(models.VisiteDB).all()
     return (
@@ -343,7 +326,7 @@ def obtenir_visites_par_bloc(bloc: str, db: Session = Depends(get_db)):
 
 
 @app.post("/api/visites", response_model=schemas.VisiteResponse)
-def attribuer_visite(visite: schemas.VisiteCreate, db: Session = Depends(get_db)):
+def attribuer_visite(visite: schemas.VisiteCreate, db: Session = Depends(database.get_db)):
     nouvelle_visite = models.VisiteDB(
         famille=visite.famille.strip(),
         adresse=visite.adresse.strip(),
@@ -359,7 +342,7 @@ def attribuer_visite(visite: schemas.VisiteCreate, db: Session = Depends(get_db)
 def mettre_a_jour_statut_visite(
     visite_id: int,
     update_data: schemas.VisiteStatutUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(database.get_db),
 ):
     visite = db.query(models.VisiteDB).filter(models.VisiteDB.id == visite_id).first()
     if not visite:
@@ -370,9 +353,10 @@ def mettre_a_jour_statut_visite(
     return visite
 
 
-# 3. Gestion des Paiements (initiation dépôt via PawaPay)
 @app.post("/api/paiements", response_model=schemas.PaiementResponse)
-def enregistrer_paiement(paiement: schemas.PaiementCreate, db: Session = Depends(get_db)):
+def enregistrer_paiement(
+    paiement: schemas.PaiementCreate, db: Session = Depends(database.get_db)
+):
     bloc_clean = paiement.bloc.strip().upper()
     montant_num = _parse_amount(paiement.montant)
     devise_clean = (paiement.devise or "CDF").strip().upper()
@@ -485,7 +469,7 @@ def verifier_statut_pawapay(deposit_id: str):
 def mettre_a_jour_statut_paiement(
     paiement_id: int,
     update_data: schemas.PaiementStatutUpdate,
-    db: Session = Depends(get_db),
+    db: Session = Depends(database.get_db),
 ):
     paiement = (
         db.query(models.PaiementDB).filter(models.PaiementDB.id == paiement_id).first()
@@ -499,7 +483,7 @@ def mettre_a_jour_statut_paiement(
 
 
 @app.get("/api/paiements/{bloc}", response_model=List[schemas.PaiementResponse])
-def obtenir_paiements_par_bloc(bloc: str, db: Session = Depends(get_db)):
+def obtenir_paiements_par_bloc(bloc: str, db: Session = Depends(database.get_db)):
     if bloc.upper() == "ALL":
         return db.query(models.PaiementDB).all()
     return (
@@ -509,9 +493,8 @@ def obtenir_paiements_par_bloc(bloc: str, db: Session = Depends(get_db)):
     )
 
 
-# 4. Gestion des Blocs et Membres
 @app.get("/api/blocs")
-def lister_blocs(db: Session = Depends(get_db)):
+def lister_blocs(db: Session = Depends(database.get_db)):
     if hasattr(models, "BlocDB"):
         rows = db.query(models.BlocDB).order_by(models.BlocDB.id.asc()).all()
         return [
@@ -528,19 +511,19 @@ def lister_blocs(db: Session = Depends(get_db)):
             "id": i + 1,
             "nom_bloc": nom,
             "identifiant_bloc": f"{_code_court_bloc(nom)}_BLC{i + 1:03d}",
-            "code_acces": "VILLE2026",
+            "code_acces": secrets.token_hex(4).upper(),
         }
         for i, nom in enumerate(BLOCS_PAR_DEFAUT)
     ]
 
 
 @app.post("/api/blocs")
-def creer_bloc(payload: schemas.BlocCreate, db: Session = Depends(get_db)):
+def creer_bloc(payload: schemas.BlocCreate, db: Session = Depends(database.get_db)):
     return _creer_ou_recuperer_bloc(db, payload.nom_bloc)
 
 
 @app.get("/api/blocs/{bloc}/membres")
-def lister_membres_bloc(bloc: str, db: Session = Depends(get_db)):
+def lister_membres_bloc(bloc: str, db: Session = Depends(database.get_db)):
     bloc_clean = bloc.strip().upper()
     rows = (
         db.query(models.MembreDB)
@@ -556,7 +539,6 @@ def lister_membres_bloc(bloc: str, db: Session = Depends(get_db)):
             "telephone": r.telephone,
             "bloc": r.bloc,
             "identifiant_membre": f"{code}_M{r.id:03d}",
-            "mot_de_passe": "Affermissement2026",
         }
         for r in rows
     ]
@@ -564,7 +546,7 @@ def lister_membres_bloc(bloc: str, db: Session = Depends(get_db)):
 
 @app.post("/api/blocs/{bloc}/membres")
 def ajouter_membre_bloc(
-    bloc: str, payload: schemas.MembreBlocCreate, db: Session = Depends(get_db)
+    bloc: str, payload: schemas.MembreBlocCreate, db: Session = Depends(database.get_db)
 ):
     return _creer_membre_et_acces(
         db=db,
@@ -576,7 +558,7 @@ def ajouter_membre_bloc(
 
 
 @app.post("/api/communaute/membres", response_model=schemas.MembreResponse)
-def inscrire_membre(membre: schemas.MembreCreate, db: Session = Depends(get_db)):
+def inscrire_membre(membre: schemas.MembreCreate, db: Session = Depends(database.get_db)):
     return _creer_membre_et_acces(
         db=db,
         nom=membre.nom,
@@ -586,11 +568,10 @@ def inscrire_membre(membre: schemas.MembreCreate, db: Session = Depends(get_db))
 
 
 @app.get("/api/communaute/membres", response_model=List[schemas.MembreResponse])
-def lister_tous_les_membres(db: Session = Depends(get_db)):
+def lister_tous_les_membres(db: Session = Depends(database.get_db)):
     return db.query(models.MembreDB).all()
 
 
-# 5. Formulaire Web Intégré Côté Serveur
 @app.get("/admin/formulaire", response_class=HTMLResponse)
 def afficher_formulaire_membre():
     return """
@@ -621,7 +602,7 @@ def afficher_formulaire_membre():
                 <input type="text" name="telephone" placeholder="Ex: +243..." required>
 
                 <label>Bloc</label>
-                <input type="text" name="bloc" placeholder="Ex: VILLE3" required>
+                <input type="text" name="bloc" placeholder="Ex: QUARTIER MISSION" required>
 
                 <button type="submit">Enregistrer et Générer les Accès</button>
             </form>
@@ -636,7 +617,7 @@ def inserer_membre_depuis_formulaire(
     nom: str = Form(...),
     telephone: str = Form(...),
     bloc: str = Form(...),
-    db: Session = Depends(get_db),
+    db: Session = Depends(database.get_db),
 ):
     data = _creer_membre_et_acces(db=db, nom=nom, telephone=telephone, bloc=bloc)
     bloc_clean = data["bloc"]
