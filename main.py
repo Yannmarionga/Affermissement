@@ -289,7 +289,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="API Backend - Affermissement App",
     description="Serveur central de gestion des visites, paiements, blocs et membres",
-    version="1.2.2",
+    version="1.2.3",
     lifespan=lifespan,
 )
 
@@ -403,6 +403,16 @@ def mettre_a_jour_statut_visite(
     db.commit()
     db.refresh(visite)
     return visite
+
+
+@app.delete("/api/visites/{visite_id}")
+def supprimer_visite(visite_id: int, db: Session = Depends(database.get_db)):
+    visite = db.query(models.VisiteDB).filter(models.VisiteDB.id == visite_id).first()
+    if not visite:
+        raise HTTPException(status_code=404, detail="Visite non trouvée")
+    db.delete(visite)
+    db.commit()
+    return {"status": "deleted", "id": visite_id}
 
 
 @app.post("/api/paiements", response_model=schemas.PaiementResponse)
@@ -534,6 +544,18 @@ def mettre_a_jour_statut_paiement(
     return paiement
 
 
+@app.delete("/api/paiements/{paiement_id}")
+def supprimer_paiement(paiement_id: int, db: Session = Depends(database.get_db)):
+    paiement = (
+        db.query(models.PaiementDB).filter(models.PaiementDB.id == paiement_id).first()
+    )
+    if not paiement:
+        raise HTTPException(status_code=404, detail="Paiement non trouvé")
+    db.delete(paiement)
+    db.commit()
+    return {"status": "deleted", "id": paiement_id}
+
+
 @app.get("/api/paiements/{bloc}", response_model=List[schemas.PaiementResponse])
 def obtenir_paiements_par_bloc(bloc: str, db: Session = Depends(database.get_db)):
     if bloc.upper() == "ALL":
@@ -572,6 +594,48 @@ def lister_blocs(db: Session = Depends(database.get_db)):
 @app.post("/api/blocs")
 def creer_bloc(payload: schemas.BlocCreate, db: Session = Depends(database.get_db)):
     return _creer_ou_recuperer_bloc(db, payload.nom_bloc)
+
+
+@app.put("/api/blocs/{bloc_id}")
+def modifier_bloc(
+    bloc_id: int, payload: schemas.BlocCreate, db: Session = Depends(database.get_db)
+):
+    if not hasattr(models, "BlocDB"):
+        raise HTTPException(status_code=400, detail="Table BlocDB indisponible")
+    bloc = db.query(models.BlocDB).filter(models.BlocDB.id == bloc_id).first()
+    if not bloc:
+        raise HTTPException(status_code=404, detail="Bloc non trouvé")
+    ancien_nom = bloc.nom_bloc
+    nouveau_nom = payload.nom_bloc.strip().upper()
+    if not nouveau_nom:
+        raise HTTPException(status_code=400, detail="Nom du bloc requis")
+    bloc.nom_bloc = nouveau_nom
+    db.query(models.UserDB).filter(models.UserDB.role == ancien_nom).update(
+        {"role": nouveau_nom}
+    )
+    db.commit()
+    db.refresh(bloc)
+    return {
+        "id": bloc.id,
+        "nom_bloc": bloc.nom_bloc,
+        "identifiant_bloc": bloc.identifiant_bloc,
+        "code_acces": bloc.code_acces,
+    }
+
+
+@app.delete("/api/blocs/{bloc_id}")
+def supprimer_bloc(bloc_id: int, db: Session = Depends(database.get_db)):
+    if not hasattr(models, "BlocDB"):
+        raise HTTPException(status_code=400, detail="Table BlocDB indisponible")
+    bloc = db.query(models.BlocDB).filter(models.BlocDB.id == bloc_id).first()
+    if not bloc:
+        raise HTTPException(status_code=404, detail="Bloc non trouvé")
+    db.query(models.UserDB).filter(
+        models.UserDB.username == bloc.identifiant_bloc
+    ).delete()
+    db.delete(bloc)
+    db.commit()
+    return {"status": "deleted", "id": bloc_id}
 
 
 @app.get("/api/blocs/{bloc}/membres")
@@ -622,6 +686,31 @@ def inscrire_membre(membre: schemas.MembreCreate, db: Session = Depends(database
 @app.get("/api/communaute/membres", response_model=List[schemas.MembreResponse])
 def lister_tous_les_membres(db: Session = Depends(database.get_db)):
     return db.query(models.MembreDB).all()
+
+
+@app.put("/api/communaute/membres/{membre_id}", response_model=schemas.MembreResponse)
+def modifier_membre(
+    membre_id: int, payload: schemas.MembreCreate, db: Session = Depends(database.get_db)
+):
+    membre = db.query(models.MembreDB).filter(models.MembreDB.id == membre_id).first()
+    if not membre:
+        raise HTTPException(status_code=404, detail="Membre non trouvé")
+    membre.nom = payload.nom.strip()
+    membre.telephone = payload.telephone.strip()
+    membre.bloc = payload.bloc.strip().upper()
+    db.commit()
+    db.refresh(membre)
+    return membre
+
+
+@app.delete("/api/communaute/membres/{membre_id}")
+def supprimer_membre(membre_id: int, db: Session = Depends(database.get_db)):
+    membre = db.query(models.MembreDB).filter(models.MembreDB.id == membre_id).first()
+    if not membre:
+        raise HTTPException(status_code=404, detail="Membre non trouvé")
+    db.delete(membre)
+    db.commit()
+    return {"status": "deleted", "id": membre_id}
 
 
 @app.get("/admin/formulaire", response_class=HTMLResponse)
