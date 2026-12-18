@@ -6,8 +6,8 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from sqlalchemy import Boolean, Column, Integer, String, Text, create_engine, text
+from pydantic import BaseModel, ConfigDict, model_validator
+from sqlalchemy import Boolean, Column, Integer, String, Text, create_engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -43,7 +43,11 @@ SEED_DEFAULT_BLOCS = os.getenv("SEED_DEFAULT_BLOCS", "false").strip().lower() in
     "yes",
     "on",
 )
-SEED_MARKER_PATH = "/tmp/.affermissement_blocs_seeded" if IS_VERCEL else "./.affermissement_blocs_seeded"
+SEED_MARKER_PATH = (
+    "/tmp/.affermissement_blocs_seeded"
+    if IS_VERCEL
+    else "./.affermissement_blocs_seeded"
+)
 
 DEFAULT_BLOCS = [
     "QUARTIER MISSION",
@@ -94,16 +98,20 @@ def _generer_identifiant_bloc(nom_bloc: str, index_fallback: int) -> str:
     clean = "".join(ch for ch in nom_bloc.upper() if ch.isalnum())
     prefix = (clean[:4] or "BLOC").ljust(4, "X")
     digest = hashlib.sha256(nom_bloc.strip().upper().encode("utf-8")).hexdigest()[:3].upper()
-    return f"{prefix}_BLC{index_fallback:03d}" if False else f"{prefix}_{digest}"
+    return f"{prefix}_{digest}" if digest else f"{prefix}_BLC{index_fallback:03d}"
 
 
 def _generer_code_acces_fixe(nom_bloc: str) -> str:
     normalise = " ".join(nom_bloc.strip().upper().split())
-    mac = hmac.new(
-        AUTH_CODE_SECRET.encode("utf-8"),
-        normalise.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()[:4].upper()
+    mac = (
+        hmac.new(
+            AUTH_CODE_SECRET.encode("utf-8"),
+            normalise.encode("utf-8"),
+            hashlib.sha256,
+        )
+        .hexdigest()[:4]
+        .upper()
+    )
     return f"BLK-{mac}"
 
 
@@ -199,8 +207,11 @@ def on_startup() -> None:
         Base.metadata.create_all(bind=engine)
         db = SessionLocal()
         try:
-            # Ne seed les 5 blocs QUE si SEED_DEFAULT_BLOCS=true ET jamais initialisé
-            if SEED_DEFAULT_BLOCS and not _deja_initialise(db) and db.query(BlocDB).count() == 0:
+            if (
+                SEED_DEFAULT_BLOCS
+                and not _deja_initialise(db)
+                and db.query(BlocDB).count() == 0
+            ):
                 for nom in DEFAULT_BLOCS:
                     _creer_ou_recuperer_bloc(db, nom)
             _marquer_initialisation_terminee(db)
@@ -227,8 +238,22 @@ class BlocCreate(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    identifiant: str
-    code_acces: str
+    model_config = ConfigDict(extra="ignore")
+
+    identifiant: Optional[str] = None
+    code_acces: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _normaliser_champs(self):
+        if not self.identifiant and self.username:
+            self.identifiant = self.username
+        if not self.code_acces and self.password:
+            self.code_acces = self.password
+        if not self.identifiant or not self.code_acces:
+            raise ValueError("identifiant/code_acces (ou username/password) requis")
+        return self
 
 
 @app.get("/")
@@ -245,7 +270,12 @@ def health():
 
 @app.get("/api/blocs")
 def lister_blocs(db: Session = Depends(get_db)):
-    blocs = db.query(BlocDB).filter(BlocDB.actif.is_(True)).order_by(BlocDB.id.asc()).all()
+    blocs = (
+        db.query(BlocDB)
+        .filter(BlocDB.actif.is_(True))
+        .order_by(BlocDB.id.asc())
+        .all()
+    )
     return [
         {
             "id": b.id,
@@ -274,7 +304,6 @@ def supprimer_bloc(bloc_id: int, db: Session = Depends(get_db)):
     if not bloc:
         raise HTTPException(status_code=404, detail="Bloc introuvable")
 
-    # On ne supprime pas UserDB ici pour ne pas casser d'autres sessions éventuelles
     db.delete(bloc)
     db.commit()
     _marquer_initialisation_terminee(db)
@@ -291,10 +320,14 @@ def vider_blocs_definitivement(db: Session = Depends(get_db)):
 
 @app.post("/api/login")
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    ident = payload.identifiant.strip().upper()
-    code = payload.code_acces.strip().upper()
+    ident = (payload.identifiant or "").strip().upper()
+    code = (payload.code_acces or "").strip().upper()
 
-    bloc = db.query(BlocDB).filter(BlocDB.identifiant_bloc == ident, BlocDB.actif.is_(True)).first()
+    bloc = (
+        db.query(BlocDB)
+        .filter(BlocDB.identifiant_bloc == ident, BlocDB.actif.is_(True))
+        .first()
+    )
     if not bloc:
         raise HTTPException(status_code=401, detail="Identifiant ou code incorrect")
 
@@ -305,6 +338,8 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     _assurer_user_bloc(db, bloc)
     return {
         "status": "ok",
+        "user_role": "bloc",
+        "message": "Connexion réussie",
         "bloc_id": bloc.id,
         "nom_bloc": bloc.nom_bloc,
         "identifiant_bloc": bloc.identifiant_bloc,
