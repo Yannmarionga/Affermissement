@@ -35,6 +35,7 @@ PAWAPAY_API_TOKEN = (
 ).strip()
 
 PAWAPAY_DEFAULT_CORRESPONDENT = os.getenv("PAWAPAY_DEFAULT_CORRESPONDENT", "").strip()
+AUTH_CODE_SECRET = os.getenv("AUTH_CODE_SECRET", "AFFERMISSEMENT_SECRET_V1").strip()
 
 BLOCS_PAR_DEFAUT = [
     "QUARTIER MISSION",
@@ -63,6 +64,14 @@ def _verify_password(password: str, stored_hash: str) -> bool:
         "sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000
     ).hex()
     return hmac.compare_digest(computed, digest)
+
+
+def _generer_code_acces_fixe(nom_bloc: str) -> str:
+    """Génère un code d'accès définitif et identique même après redémarrage Vercel."""
+    digest = hashlib.sha256(
+        f"{AUTH_CODE_SECRET}:{nom_bloc.strip().upper()}".encode("utf-8")
+    ).hexdigest()
+    return f"BLK-{digest[:4].upper()}"
 
 
 def _parse_amount(montant_str: str) -> float:
@@ -146,6 +155,10 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
             .first()
         )
         if existant:
+            code_fixe = existant.code_acces or _generer_code_acces_fixe(bloc_clean)
+            if existant.code_acces != code_fixe:
+                existant.code_acces = code_fixe
+
             user_bloc = (
                 db.query(models.UserDB)
                 .filter(models.UserDB.username == existant.identifiant_bloc)
@@ -155,19 +168,20 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
                 db.add(
                     models.UserDB(
                         username=existant.identifiant_bloc,
-                        password_hash=_hash_password(existant.code_acces),
+                        password_hash=_hash_password(code_fixe),
                         role=existant.nom_bloc,
                     )
                 )
             else:
-                user_bloc.password_hash = _hash_password(existant.code_acces)
+                if not _verify_password(code_fixe, user_bloc.password_hash):
+                    user_bloc.password_hash = _hash_password(code_fixe)
                 user_bloc.role = existant.nom_bloc
             db.commit()
             return {
                 "id": existant.id,
                 "nom_bloc": existant.nom_bloc,
                 "identifiant_bloc": existant.identifiant_bloc,
-                "code_acces": existant.code_acces,
+                "code_acces": code_fixe,
             }
 
         code = _code_court_bloc(bloc_clean)
@@ -180,7 +194,7 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
         ):
             num += 1
             identifiant = f"{code}_BLC{num:03d}"
-        code_acces = f"BLK-{secrets.token_hex(2).upper()}"
+        code_acces = _generer_code_acces_fixe(bloc_clean)
 
         bloc_row = models.BlocDB(
             nom_bloc=bloc_clean,
@@ -213,11 +227,12 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str):
             "code_acces": bloc_row.code_acces,
         }
 
+    code_acces = _generer_code_acces_fixe(bloc_clean)
     return {
         "id": 0,
         "nom_bloc": bloc_clean,
         "identifiant_bloc": f"{_code_court_bloc(bloc_clean)}_BLC",
-        "code_acces": secrets.token_hex(4).upper(),
+        "code_acces": code_acces,
     }
 
 
@@ -243,7 +258,7 @@ def _creer_membre_et_acces(
 
     code = _code_court_bloc(bloc_clean)
     username_genere = f"{code}_M{nouveau_membre.id:03d}"
-    mot_de_passe_temporaire = f"AFF-{secrets.token_hex(3).upper()}"
+    mot_de_passe_fixe = f"AFF-{_generer_code_acces_fixe(f'{bloc_clean}:{nouveau_membre.id}')[-4:]}"
 
     existant_user = (
         db.query(models.UserDB)
@@ -253,7 +268,7 @@ def _creer_membre_et_acces(
     if not existant_user:
         nouvel_utilisateur = models.UserDB(
             username=username_genere,
-            password_hash=_hash_password(mot_de_passe_temporaire),
+            password_hash=_hash_password(mot_de_passe_fixe),
             role=bloc_clean,
         )
         db.add(nouvel_utilisateur)
@@ -268,8 +283,8 @@ def _creer_membre_et_acces(
         "date_inscription": nouveau_membre.date_inscription,
         "username": username_genere,
         "identifiant_membre": username_genere,
-        "temp_password": mot_de_passe_temporaire,
-        "mot_de_passe": mot_de_passe_temporaire,
+        "temp_password": mot_de_passe_fixe,
+        "mot_de_passe": mot_de_passe_fixe,
     }
 
 
@@ -289,7 +304,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="API Backend - Affermissement App",
     description="Serveur central de gestion des visites, paiements, blocs et membres",
-    version="1.2.3",
+    version="1.2.4",
     lifespan=lifespan,
 )
 
@@ -585,7 +600,7 @@ def lister_blocs(db: Session = Depends(database.get_db)):
             "id": i + 1,
             "nom_bloc": nom,
             "identifiant_bloc": f"{_code_court_bloc(nom)}_BLC{i + 1:03d}",
-            "code_acces": secrets.token_hex(4).upper(),
+            "code_acces": _generer_code_acces_fixe(nom),
         }
         for i, nom in enumerate(BLOCS_PAR_DEFAUT)
     ]
