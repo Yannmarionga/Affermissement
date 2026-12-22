@@ -578,14 +578,25 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
         if PAWAPAY_CALLBACK_URL:
             pawapay_body["callbackUrl"] = PAWAPAY_CALLBACK_URL
 
+        headers = {
+            "Authorization": f"Bearer {PAWAPAY_TOKEN}",
+            "Content-Type": "application/json",
+        }
+        print(
+            "PAWAPAY_REQ_DEBUG=",
+            list(headers.keys()),
+            "LEN=",
+            len(PAWAPAY_TOKEN),
+            "PREFIX=",
+            headers["Authorization"][:17],
+            flush=True,
+        )
+
         try:
             async with httpx.AsyncClient(timeout=20) as client:
                 res = await client.post(
                     f"{PAWAPAY_BASE_URL}/v2/deposits",
-                    headers={
-                        "Authorization": f"Bearer {PAWAPAY_TOKEN}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     json=pawapay_body,
                 )
         except httpx.HTTPError as exc:
