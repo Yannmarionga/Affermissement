@@ -1,13 +1,15 @@
 import hashlib
 import hmac
 import os
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, model_validator
-from sqlalchemy import Boolean, Column, Integer, String, Text, create_engine
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -57,6 +59,27 @@ DEFAULT_BLOCS = [
     "KIKULA",
 ]
 
+# ---------------------------------------------------------------------------
+# Configuration PawaPay
+# ---------------------------------------------------------------------------
+PAWAPAY_TOKEN = (
+    os.getenv("PAWAPAY_API_KEY") or os.getenv("PAWAPAY_API_TOKEN") or ""
+).strip()
+PAWAPAY_BASE_URL = os.getenv(
+    "PAWAPAY_BASE_URL", "https://api.sandbox.pawapay.io"
+).rstrip("/")
+PAWAPAY_CALLBACK_URL = os.getenv(
+    "PAWAPAY_CALLBACK_URL",
+    "https://affermissement-production.up.railway.app/api/webhooks/pawapay",
+).strip()
+
+OPERATEUR_TO_CORRESPONDENT = {
+    "Airtel Money": "AIRTEL_COD",
+    "Orange Money": "ORANGE_COD",
+    "M-Pesa": "VODACOM_MPESA_COD",
+    "AfriMoney": "AFRICELL_COD",
+}
+
 
 # ---------------------------------------------------------------------------
 # Modèles SQLAlchemy
@@ -87,8 +110,32 @@ class AppStateDB(Base):
     value = Column(Text, nullable=False)
 
 
+class PaiementDB(Base):
+    __tablename__ = "paiements"
+
+    id = Column(Integer, primary_key=True, index=True)
+    bloc = Column(String(64), nullable=False, index=True)
+    nom_bloc = Column(String(160), nullable=True)
+    nom_payeur = Column(String(160), nullable=False)
+    type_contribution = Column(String(120), nullable=False)
+    mois = Column(String(200), nullable=False)
+    montant = Column(String(64), nullable=False)
+    devise = Column(String(16), default="CDF", nullable=False)
+    operateur = Column(String(64), nullable=False)
+    telephone = Column(String(40), nullable=False)
+    telephone_recepteur = Column(String(40), nullable=True)
+    code_confirmation = Column(String(120), nullable=True)
+    pawapay_deposit_id = Column(String(64), unique=True, nullable=True, index=True)
+    statut = Column(String(40), default="EN_ATTENTE", nullable=False)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Helpers Auth & Codes fixes
+# Helpers Auth, Codes fixes & PawaPay
 # ---------------------------------------------------------------------------
 def _hash_password(raw: str) -> str:
     return hashlib.sha256(f"{AUTH_CODE_SECRET}:{raw}".encode("utf-8")).hexdigest()
@@ -185,8 +232,48 @@ def _creer_ou_recuperer_bloc(db: Session, nom_bloc: str) -> BlocDB:
     return bloc
 
 
+def _normaliser_telephone_rdc(tel: str) -> str:
+    digits = "".join(ch for ch in tel if ch.isdigit())
+    if digits.startswith("243"):
+        return digits
+    if digits.startswith("0"):
+        return "243" + digits[1:]
+    return digits
+
+
+def _extraire_montant_numerique(montant_str: str) -> str:
+    netto = (
+        montant_str.upper()
+        .replace("CDF", "")
+        .replace("USD", "")
+        .replace(",", ".")
+        .strip()
+    )
+    return netto.split()[0] if netto else "0"
+
+
+def _paiement_to_dict(p: PaiementDB) -> dict:
+    return {
+        "id": p.id,
+        "bloc": p.bloc,
+        "nom_bloc": p.nom_bloc,
+        "nom_payeur": p.nom_payeur,
+        "type_contribution": p.type_contribution,
+        "mois": p.mois,
+        "montant": p.montant,
+        "devise": p.devise,
+        "operateur": p.operateur,
+        "telephone": p.telephone,
+        "telephone_recepteur": p.telephone_recepteur,
+        "code_confirmation": p.code_confirmation,
+        "pawapay_deposit_id": p.pawapay_deposit_id,
+        "statut": p.statut,
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+    }
+
+
 # ---------------------------------------------------------------------------
-# Initialisation contrôlée (jamais de réinsertion silencieuse après suppression)
+# Initialisation contrôlée
 # ---------------------------------------------------------------------------
 STARTUP_INIT_ERROR: Optional[str] = None
 
@@ -231,7 +318,7 @@ def get_db():
 
 
 # ---------------------------------------------------------------------------
-# Schémas & Routes
+# Schémas
 # ---------------------------------------------------------------------------
 class BlocCreate(BaseModel):
     nom_bloc: str
@@ -256,12 +343,31 @@ class LoginRequest(BaseModel):
         return self
 
 
+class PaiementCreate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    bloc: str = Field(..., min_length=1)
+    nom_bloc: Optional[str] = None
+    nom_payeur: str = Field(..., min_length=1)
+    type_contribution: str = Field(..., min_length=1)
+    mois: str = Field(..., min_length=1)
+    montant: str = Field(..., min_length=1)
+    code_confirmation: Optional[str] = None
+    telephone: str = Field(..., min_length=1)
+    telephone_recepteur: Optional[str] = None
+    operateur: str = Field(..., min_length=1)
+    devise: str = "CDF"
+
+
+# ---------------------------------------------------------------------------
+# Routes Santé, Blocs & Auth
+# ---------------------------------------------------------------------------
 @app.get("/")
 def health():
     return {
         "status": "ok",
         "message": "Serveur Affermissement actif",
-        "pawapay_configured": bool(os.getenv("PAWAPAY_API_KEY")),
+        "pawapay_configured": bool(PAWAPAY_TOKEN),
         "seed_default_blocs": SEED_DEFAULT_BLOCS,
         "startup_init_error": STARTUP_INIT_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -344,3 +450,132 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
         "nom_bloc": bloc.nom_bloc,
         "identifiant_bloc": bloc.identifiant_bloc,
     }
+
+
+# ---------------------------------------------------------------------------
+# Routes Paiements & Webhook PawaPay
+# ---------------------------------------------------------------------------
+@app.get("/api/paiements/{bloc}")
+def lister_paiements(bloc: str, db: Session = Depends(get_db)):
+    cible = bloc.strip().upper()
+    query = db.query(PaiementDB)
+    if cible != "ALL":
+        query = query.filter(PaiementDB.bloc == cible)
+    paiements = query.order_by(PaiementDB.id.desc()).all()
+    return [_paiement_to_dict(p) for p in paiements]
+
+
+@app.post("/api/paiements", status_code=201)
+async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db)):
+    correspondent = OPERATEUR_TO_CORRESPONDENT.get(payload.operateur.strip())
+    if not correspondent:
+        raise HTTPException(
+            status_code=400, detail="Opérateur Mobile Money non supporté"
+        )
+
+    deposit_id = str(uuid.uuid4())
+    bloc_clean = payload.bloc.strip().upper()
+    msisdn = _normaliser_telephone_rdc(payload.telephone)
+    amount = _extraire_montant_numerique(payload.montant)
+
+    paiement = PaiementDB(
+        bloc=bloc_clean,
+        nom_bloc=(payload.nom_bloc or "").strip() or None,
+        nom_payeur=payload.nom_payeur.strip(),
+        type_contribution=payload.type_contribution.strip(),
+        mois=payload.mois.strip(),
+        montant=payload.montant.strip(),
+        devise=payload.devise.strip().upper() or "CDF",
+        operateur=payload.operateur.strip(),
+        telephone=payload.telephone.strip(),
+        telephone_recepteur=(payload.telephone_recepteur or "").strip() or None,
+        code_confirmation=payload.code_confirmation or f"PAWAPAY-{deposit_id[:8]}",
+        pawapay_deposit_id=deposit_id,
+        statut="EN_ATTENTE",
+    )
+    db.add(paiement)
+    db.commit()
+    db.refresh(paiement)
+
+    if PAWAPAY_TOKEN:
+        pawapay_body = {
+            "depositId": deposit_id,
+            "amount": amount,
+            "currency": paiement.devise,
+            "correspondent": correspondent,
+            "payer": {
+                "type": "MSISDN",
+                "address": {"value": msisdn},
+            },
+            "customerTimestamp": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "statementDescription": paiement.type_contribution[:22],
+            "metadata": [
+                {"bloc": bloc_clean},
+                {"nom_payeur": paiement.nom_payeur},
+                *(
+                    [{"telephone_recepteur": paiement.telephone_recepteur}]
+                    if paiement.telephone_recepteur
+                    else []
+                ),
+            ],
+        }
+        if PAWAPAY_CALLBACK_URL:
+            pawapay_body["callbackUrl"] = PAWAPAY_CALLBACK_URL
+
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                res = await client.post(
+                    f"{PAWAPAY_BASE_URL}/v2/deposits",
+                    headers={
+                        "Authorization": f"Bearer {PAWAPAY_TOKEN}",
+                        "Content-Type": "application/json",
+                    },
+                    json=pawapay_body,
+                )
+        except httpx.HTTPError as exc:
+            paiement.statut = "ÉCHEC"
+            db.commit()
+            raise HTTPException(
+                status_code=502,
+                detail=f"Erreur réseau PawaPay : {exc}",
+            )
+
+        if res.status_code not in (200, 201, 202):
+            paiement.statut = "ÉCHEC"
+            db.commit()
+            raise HTTPException(
+                status_code=502,
+                detail=f"Erreur PawaPay ({res.status_code}) : {res.text}",
+            )
+
+    return _paiement_to_dict(paiement)
+
+
+@app.post("/api/webhooks/pawapay")
+async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
+    data = await request.json()
+    deposit_id = data.get("depositId")
+    status = (data.get("status") or "").strip().upper()
+
+    if not deposit_id:
+        raise HTTPException(status_code=400, detail="depositId manquant")
+
+    paiement = (
+        db.query(PaiementDB)
+        .filter(PaiementDB.pawapay_deposit_id == deposit_id)
+        .first()
+    )
+    if not paiement:
+        return {"status": "ignored", "depositId": deposit_id}
+
+    if status in ("COMPLETED", "ACCEPTED"):
+        paiement.statut = "Validé"
+    elif status in ("FAILED", "REJECTED"):
+        paiement.statut = "Échoué"
+    else:
+        paiement.statut = status or "EN_ATTENTE"
+
+    db.commit()
+    return {"status": "ok", "depositId": deposit_id, "statut": paiement.statut}
