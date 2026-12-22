@@ -8,6 +8,7 @@ from typing import Optional
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import Column, DateTime, Integer, String, Text, create_engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
@@ -55,7 +56,9 @@ class PaiementDB(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     pawapay_deposit_id = Column(String(64), unique=True, index=True, nullable=True)
-    bloc = Column(String(100), nullable=True, index=True)
+    nom_payeur = Column(String(120), nullable=True)
+    type_contribution = Column(String(120), nullable=True)
+    bloc = Column(String(120), nullable=True, index=True)
     telephone_payeur = Column(String(24), nullable=True)
     telephone_recepteur = Column(String(24), nullable=True)
     operateur = Column(String(50), nullable=True)
@@ -78,7 +81,7 @@ class ReversementDB(Base):
     id = Column(Integer, primary_key=True, index=True)
     payout_id = Column(String(64), unique=True, index=True, nullable=False)
     reference_paiement_id = Column(Integer, unique=True, nullable=True, index=True)
-    bloc = Column(String(100), nullable=True, index=True)
+    bloc = Column(String(120), nullable=True, index=True)
     telephone_recepteur = Column(String(24), nullable=False)
     operateur = Column(String(50), nullable=False)
     correspondent = Column(String(50), nullable=False)
@@ -162,6 +165,18 @@ def calculer_montant_net_payout(montant_depose: str) -> Decimal:
 # ---------------------------------------------------------------------------
 # Schémas Pydantic
 # ---------------------------------------------------------------------------
+class PaiementCreate(BaseModel):
+    nom_payeur: Optional[str] = None
+    type_contribution: Optional[str] = None
+    bloc: Optional[str] = None
+    operateur: str = Field(..., min_length=1)
+    telephone_payeur: str = Field(..., min_length=8)
+    telephone_recepteur: Optional[str] = None
+    operateur_recepteur: Optional[str] = None
+    montant: str = Field(..., min_length=1)
+    devise: str = "CDF"
+
+
 class PayoutCreate(BaseModel):
     montant: str = Field(..., min_length=1)
     telephone_recepteur: str = Field(..., min_length=8)
@@ -185,14 +200,139 @@ class PayoutResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Application FastAPI
+# Application FastAPI + CORS
 # ---------------------------------------------------------------------------
 app = FastAPI(title="Affermissement Backend")
+
+cors_origins_env = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+allow_origins = (
+    ["*"]
+    if cors_origins_env == "*"
+    else [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allow_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/health")
 def health():
     return {"status": "ok", "auto_payout_enabled": AUTO_PAYOUT_ENABLED}
+
+
+@app.post("/api/paiements", status_code=status.HTTP_201_CREATED)
+async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db)):
+    if not PAWAPAY_TOKEN:
+        raise HTTPException(status_code=500, detail="PAWAPAY_API_KEY manquante sur le serveur")
+
+    operateur_clean = payload.operateur.strip()
+    correspondent = OPERATEUR_TO_CORRESPONDENT.get(operateur_clean)
+    if not correspondent:
+        raise HTTPException(status_code=400, detail=f"Opérateur non supporté: {operateur_clean}")
+
+    telephone_payeur = normaliser_telephone_rdc(payload.telephone_payeur)
+    telephone_recepteur = (
+        normaliser_telephone_rdc(payload.telephone_recepteur)
+        if payload.telephone_recepteur
+        else None
+    )
+    montant = extraire_montant_numerique(payload.montant)
+    devise = (payload.devise or "CDF").strip().upper()
+    deposit_id = str(uuid.uuid4())
+
+    body = {
+        "depositId": deposit_id,
+        "amount": montant,
+        "currency": devise,
+        "payer": {
+            "type": "MMO",
+            "accountDetails": {
+                "phoneNumber": telephone_payeur,
+                "provider": correspondent,
+            },
+        },
+        "metadata": [
+            {"source": "affermissement_deposit"},
+            {"bloc": payload.bloc or ""},
+            {"nom_payeur": payload.nom_payeur or ""},
+        ],
+    }
+
+    headers = {
+        "Authorization": f"Bearer {PAWAPAY_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    if PUBLIC_WEBHOOK_URL:
+        headers["X-Callback-URL"] = PUBLIC_WEBHOOK_URL
+
+    async with httpx.AsyncClient(timeout=25) as client:
+        res = await client.post(f"{PAWAPAY_BASE_URL}/v2/deposits", headers=headers, json=body)
+
+    if res.status_code not in (200, 201, 202):
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erreur PawaPay Deposit ({res.status_code}): {res.text}",
+        )
+
+    data = res.json() if res.content else {}
+    statut = mapper_statut_deposit(data.get("status") or "ACCEPTED")
+
+    paiement = PaiementDB(
+        pawapay_deposit_id=deposit_id,
+        nom_payeur=payload.nom_payeur,
+        type_contribution=payload.type_contribution,
+        bloc=payload.bloc,
+        telephone_payeur=telephone_payeur,
+        telephone_recepteur=telephone_recepteur,
+        operateur=operateur_clean,
+        operateur_recepteur=payload.operateur_recepteur or operateur_clean,
+        montant=montant,
+        devise=devise,
+        statut=statut,
+    )
+    db.add(paiement)
+    db.commit()
+    db.refresh(paiement)
+
+    return {
+        "id": paiement.id,
+        "deposit_id": paiement.pawapay_deposit_id,
+        "statut": paiement.statut,
+        "montant": paiement.montant,
+        "devise": paiement.devise,
+    }
+
+
+@app.get("/api/paiements")
+def lister_paiements(limit: int = 50, db: Session = Depends(get_db)):
+    rows = (
+        db.query(PaiementDB)
+        .order_by(PaiementDB.id.desc())
+        .limit(min(max(limit, 1), 200))
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "deposit_id": r.pawapay_deposit_id,
+            "nom_payeur": r.nom_payeur,
+            "type_contribution": r.type_contribution,
+            "bloc": r.bloc,
+            "telephone_payeur": r.telephone_payeur,
+            "telephone_recepteur": r.telephone_recepteur,
+            "operateur": r.operateur,
+            "montant": r.montant,
+            "devise": r.devise,
+            "statut": r.statut,
+            "payout_id": r.payout_id,
+        }
+        for r in rows
+    ]
 
 
 async def _executer_payout(payload: PayoutCreate, db: Session) -> PayoutResponse:
