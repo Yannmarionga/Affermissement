@@ -73,6 +73,16 @@ PAWAPAY_CALLBACK_URL = os.getenv(
     "https://affermissement-production.up.railway.app/api/webhooks/pawapay",
 ).strip()
 
+print(
+    "PAWAPAY_BASE_URL=",
+    PAWAPAY_BASE_URL,
+    "TOKEN_LEN=",
+    len(PAWAPAY_TOKEN),
+    "PREFIX=",
+    PAWAPAY_TOKEN[:8],
+    flush=True,
+)
+
 OPERATEUR_TO_CORRESPONDENT = {
     "Airtel Money": "AIRTEL_COD",
     "Orange Money": "ORANGE_COD",
@@ -476,7 +486,12 @@ async def statut_paiement(deposit_id: str, db: Session = Depends(get_db)):
     if not paiement:
         raise HTTPException(status_code=404, detail="Transaction introuvable")
 
-    if PAWAPAY_TOKEN and paiement.statut.upper() in ("EN_ATTENTE", "PENDING"):
+    if PAWAPAY_TOKEN and paiement.statut.upper() in (
+        "EN_ATTENTE",
+        "PENDING",
+        "ÉCHEC",
+        "ÉCHOUÉ",
+    ):
         try:
             async with httpx.AsyncClient(timeout=15) as client:
                 res = await client.get(
