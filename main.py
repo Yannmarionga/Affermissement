@@ -517,6 +517,7 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
         metadata_items = [
             {"bloc": bloc_clean},
             {"nom_payeur": paiement.nom_payeur},
+            {"type_contribution": paiement.type_contribution[:22]},
         ]
         if paiement.telephone_recepteur:
             metadata_items.append(
@@ -537,7 +538,6 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
             "customerTimestamp": datetime.now(timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
-            "statementDescription": paiement.type_contribution[:22],
             "metadata": metadata_items,
         }
 
