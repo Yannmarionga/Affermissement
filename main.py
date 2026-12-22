@@ -13,10 +13,9 @@ from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
-# Configuration DB (repli SQLite /tmp/ sur Vercel si DATABASE_URL absente)
+# Configuration DB (PostgreSQL via DATABASE_URL ; repli SQLite local si absent)
 # ---------------------------------------------------------------------------
 RAW_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-IS_VERCEL = bool(os.getenv("VERCEL"))
 
 if RAW_DATABASE_URL:
     DATABASE_URL = (
@@ -26,8 +25,7 @@ if RAW_DATABASE_URL:
     )
     connect_args = {}
 else:
-    db_path = "/tmp/affermissement.db" if IS_VERCEL else "./affermissement.db"
-    DATABASE_URL = f"sqlite:///{db_path}"
+    DATABASE_URL = "sqlite:///./affermissement.db"
     connect_args = {"check_same_thread": False}
 
 engine = create_engine(
@@ -39,20 +37,16 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 AUTH_CODE_SECRET = os.getenv("AUTH_CODE_SECRET", "dev-secret-change-me")
-SEED_MARKER_PATH = (
-    "/tmp/.affermissement_blocs_seeded"
-    if IS_VERCEL
-    else "./.affermissement_blocs_seeded"
-)
+SEED_MARKER_PATH = "./.affermissement_blocs_seeded"
 
 # ---------------------------------------------------------------------------
-# Configuration PawaPay
+# Configuration PawaPay (Production)
 # ---------------------------------------------------------------------------
 PAWAPAY_TOKEN = (
     os.getenv("PAWAPAY_API_KEY") or os.getenv("PAWAPAY_API_TOKEN") or ""
 ).strip()
 PAWAPAY_BASE_URL = os.getenv(
-    "PAWAPAY_BASE_URL", "https://api.sandbox.pawapay.io"
+    "PAWAPAY_BASE_URL", "https://api.pawapay.io"
 ).rstrip("/")
 PAWAPAY_CALLBACK_URL = os.getenv(
     "PAWAPAY_CALLBACK_URL",
@@ -342,6 +336,8 @@ def health():
         "status": "ok",
         "message": "Serveur Affermissement actif",
         "pawapay_configured": bool(PAWAPAY_TOKEN),
+        "pawapay_base_url": PAWAPAY_BASE_URL,
+        "database_configured": bool(RAW_DATABASE_URL),
         "startup_init_error": STARTUP_INIT_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -593,13 +589,39 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
     data = await request.json()
     print("PAWAPAY_WEBHOOK_BODY=", data, flush=True)
 
-    payload = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else (data if isinstance(data, dict) else {})
-    deposit_id = payload.get("depositId") or (data.get("depositId") if isinstance(data, dict) else None)
+    payload = (
+        data.get("data")
+        if isinstance(data, dict) and isinstance(data.get("data"), dict)
+        else (data if isinstance(data, dict) else {})
+    )
+    checkout_id = payload.get("checkoutId") or (
+        data.get("checkoutId") if isinstance(data, dict) else None
+    )
+    refund_id = payload.get("refundId") or (
+        data.get("refundId") if isinstance(data, dict) else None
+    )
+    deposit_id = payload.get("depositId") or (
+        data.get("depositId") if isinstance(data, dict) else None
+    )
     status = (
         payload.get("status")
         or (data.get("status") if isinstance(data, dict) else None)
         or ""
     ).strip().upper()
+
+    if checkout_id and not deposit_id:
+        return {
+            "status": "received_checkout",
+            "checkoutId": checkout_id,
+            "rawStatus": status,
+        }
+
+    if refund_id and not deposit_id:
+        return {
+            "status": "received_refund",
+            "refundId": refund_id,
+            "rawStatus": status,
+        }
 
     if not deposit_id:
         raise HTTPException(status_code=400, detail="depositId manquant")
