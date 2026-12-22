@@ -59,16 +59,6 @@ PAWAPAY_CALLBACK_URL = os.getenv(
     "https://affermissement-production.up.railway.app/api/webhooks/pawapay",
 ).strip()
 
-print(
-    "PAWAPAY_BASE_URL=",
-    PAWAPAY_BASE_URL,
-    "TOKEN_LEN=",
-    len(PAWAPAY_TOKEN),
-    "PREFIX=",
-    PAWAPAY_TOKEN[:8],
-    flush=True,
-)
-
 OPERATEUR_TO_CORRESPONDENT = {
     "Airtel Money": "AIRTEL_COD",
     "Orange Money": "ORANGE_COD",
@@ -524,6 +514,15 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
     db.refresh(paiement)
 
     if PAWAPAY_TOKEN:
+        metadata_items = [
+            {"bloc": bloc_clean},
+            {"nom_payeur": paiement.nom_payeur},
+        ]
+        if paiement.telephone_recepteur:
+            metadata_items.append(
+                {"telephone_recepteur": paiement.telephone_recepteur}
+            )
+
         pawapay_body = {
             "depositId": deposit_id,
             "amount": amount,
@@ -539,30 +538,13 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
             "statementDescription": paiement.type_contribution[:22],
-            "metadata": {
-                "bloc": bloc_clean,
-                "nom_payeur": paiement.nom_payeur,
-                **(
-                    {"telephone_recepteur": paiement.telephone_recepteur}
-                    if paiement.telephone_recepteur
-                    else {}
-                ),
-            },
+            "metadata": metadata_items,
         }
 
         headers = {
             "Authorization": f"Bearer {PAWAPAY_TOKEN}",
             "Content-Type": "application/json",
         }
-        print(
-            "PAWAPAY_REQ_DEBUG=",
-            list(headers.keys()),
-            "LEN=",
-            len(PAWAPAY_TOKEN),
-            "PREFIX=",
-            headers["Authorization"][:17],
-            flush=True,
-        )
 
         try:
             async with httpx.AsyncClient(timeout=20) as client:
