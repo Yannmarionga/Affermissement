@@ -267,6 +267,7 @@ def _paiement_to_dict(p: PaiementDB) -> dict:
         "telephone_recepteur": p.telephone_recepteur,
         "code_confirmation": p.code_confirmation,
         "pawapay_deposit_id": p.pawapay_deposit_id,
+        "deposit_id": p.pawapay_deposit_id,
         "statut": p.statut,
         "created_at": p.created_at.isoformat() if p.created_at else None,
     }
@@ -453,7 +454,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
-# Routes Paiements & Webhook PawaPay
+# Routes Paiements, Statut & Webhook PawaPay
 # ---------------------------------------------------------------------------
 @app.get("/api/paiements/{bloc}")
 def lister_paiements(bloc: str, db: Session = Depends(get_db)):
@@ -463,6 +464,44 @@ def lister_paiements(bloc: str, db: Session = Depends(get_db)):
         query = query.filter(PaiementDB.bloc == cible)
     paiements = query.order_by(PaiementDB.id.desc()).all()
     return [_paiement_to_dict(p) for p in paiements]
+
+
+@app.get("/api/paiements/statut/{deposit_id}")
+async def statut_paiement(deposit_id: str, db: Session = Depends(get_db)):
+    paiement = (
+        db.query(PaiementDB)
+        .filter(PaiementDB.pawapay_deposit_id == deposit_id)
+        .first()
+    )
+    if not paiement:
+        raise HTTPException(status_code=404, detail="Transaction introuvable")
+
+    if PAWAPAY_TOKEN and paiement.statut.upper() in ("EN_ATTENTE", "PENDING"):
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                res = await client.get(
+                    f"{PAWAPAY_BASE_URL}/v2/deposits/{deposit_id}",
+                    headers={"Authorization": f"Bearer {PAWAPAY_TOKEN}"},
+                )
+            if res.status_code == 200:
+                body = res.json()
+                data = body.get("data") if isinstance(body, dict) else None
+                raw_status = (
+                    (data.get("status") if isinstance(data, dict) else body.get("status"))
+                    or ""
+                ).upper()
+                if raw_status in ("COMPLETED", "ACCEPTED"):
+                    paiement.statut = "Validé"
+                    db.commit()
+                    db.refresh(paiement)
+                elif raw_status in ("FAILED", "REJECTED"):
+                    paiement.statut = "Échoué"
+                    db.commit()
+                    db.refresh(paiement)
+        except httpx.HTTPError:
+            pass
+
+    return _paiement_to_dict(paiement)
 
 
 @app.post("/api/paiements", status_code=201)
@@ -550,6 +589,24 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
                 detail=f"Erreur PawaPay ({res.status_code}) : {res.text}",
             )
 
+    return _paiement_to_dict(paiement)
+
+
+@app.patch("/api/paiements/{paiement_id}/statut")
+def mettre_a_jour_statut_paiement(
+    paiement_id: int,
+    statut: str,
+    reference: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    paiement = db.query(PaiementDB).filter(PaiementDB.id == paiement_id).first()
+    if not paiement:
+        raise HTTPException(status_code=404, detail="Paiement introuvable")
+    paiement.statut = statut.strip()
+    if reference:
+        paiement.code_confirmation = reference.strip()
+    db.commit()
+    db.refresh(paiement)
     return _paiement_to_dict(paiement)
 
 
