@@ -39,25 +39,11 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 AUTH_CODE_SECRET = os.getenv("AUTH_CODE_SECRET", "dev-secret-change-me")
-SEED_DEFAULT_BLOCS = os.getenv("SEED_DEFAULT_BLOCS", "false").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
 SEED_MARKER_PATH = (
     "/tmp/.affermissement_blocs_seeded"
     if IS_VERCEL
     else "./.affermissement_blocs_seeded"
 )
-
-DEFAULT_BLOCS = [
-    "QUARTIER MISSION",
-    "KADEL",
-    "SHITURU",
-    "PANDA",
-    "KIKULA",
-]
 
 # ---------------------------------------------------------------------------
 # Configuration PawaPay
@@ -184,12 +170,6 @@ def _marquer_initialisation_terminee(db: Session) -> None:
         pass
 
 
-def _deja_initialise(db: Session) -> bool:
-    if db.query(AppStateDB).filter(AppStateDB.key == "blocs_initialized").first():
-        return True
-    return os.path.exists(SEED_MARKER_PATH)
-
-
 def _assurer_user_bloc(db: Session, bloc: BlocDB) -> None:
     user = db.query(UserDB).filter(UserDB.username == bloc.identifiant_bloc).first()
     expected_hash = _hash_password(bloc.code_acces)
@@ -305,13 +285,6 @@ def on_startup() -> None:
         Base.metadata.create_all(bind=engine)
         db = SessionLocal()
         try:
-            if (
-                SEED_DEFAULT_BLOCS
-                and not _deja_initialise(db)
-                and db.query(BlocDB).count() == 0
-            ):
-                for nom in DEFAULT_BLOCS:
-                    _creer_ou_recuperer_bloc(db, nom)
             _marquer_initialisation_terminee(db)
         finally:
             db.close()
@@ -379,7 +352,6 @@ def health():
         "status": "ok",
         "message": "Serveur Affermissement actif",
         "pawapay_configured": bool(PAWAPAY_TOKEN),
-        "seed_default_blocs": SEED_DEFAULT_BLOCS,
         "startup_init_error": STARTUP_INIT_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -556,10 +528,12 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
             "depositId": deposit_id,
             "amount": amount,
             "currency": paiement.devise,
-            "correspondent": correspondent,
             "payer": {
-                "type": "MSISDN",
-                "address": {"value": msisdn},
+                "type": "MMO",
+                "accountDetails": {
+                    "phoneNumber": msisdn,
+                    "provider": correspondent,
+                },
             },
             "customerTimestamp": datetime.now(timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
