@@ -535,9 +535,6 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
                     "provider": correspondent,
                 },
             },
-            "customerTimestamp": datetime.now(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            ),
             "metadata": metadata_items,
         }
 
