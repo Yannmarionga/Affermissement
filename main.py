@@ -591,8 +591,15 @@ def mettre_a_jour_statut_paiement(
 @app.post("/api/webhooks/pawapay")
 async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
     data = await request.json()
-    deposit_id = data.get("depositId")
-    status = (data.get("status") or "").strip().upper()
+    print("PAWAPAY_WEBHOOK_BODY=", data, flush=True)
+
+    payload = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else (data if isinstance(data, dict) else {})
+    deposit_id = payload.get("depositId") or (data.get("depositId") if isinstance(data, dict) else None)
+    status = (
+        payload.get("status")
+        or (data.get("status") if isinstance(data, dict) else None)
+        or ""
+    ).strip().upper()
 
     if not deposit_id:
         raise HTTPException(status_code=400, detail="depositId manquant")
@@ -609,8 +616,8 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
         paiement.statut = "Validé"
     elif status in ("FAILED", "REJECTED"):
         paiement.statut = "Échoué"
-    else:
-        paiement.statut = status or "EN_ATTENTE"
+    elif status:
+        paiement.statut = status
 
     db.commit()
     return {"status": "ok", "depositId": deposit_id, "statut": paiement.statut}
