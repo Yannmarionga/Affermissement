@@ -565,18 +565,16 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
             "statementDescription": paiement.type_contribution[:22],
-            "metadata": [
-                {"bloc": bloc_clean},
-                {"nom_payeur": paiement.nom_payeur},
-                *(
-                    [{"telephone_recepteur": paiement.telephone_recepteur}]
+            "metadata": {
+                "bloc": bloc_clean,
+                "nom_payeur": paiement.nom_payeur,
+                **(
+                    {"telephone_recepteur": paiement.telephone_recepteur}
                     if paiement.telephone_recepteur
-                    else []
+                    else {}
                 ),
-            ],
+            },
         }
-        if PAWAPAY_CALLBACK_URL:
-            pawapay_body["callbackUrl"] = PAWAPAY_CALLBACK_URL
 
         headers = {
             "Authorization": f"Bearer {PAWAPAY_TOKEN}",
@@ -608,6 +606,7 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
             )
 
         if res.status_code not in (200, 201, 202):
+            print("PAWAPAY_ERR_BODY=", res.status_code, res.text, flush=True)
             paiement.statut = "ÉCHEC"
             db.commit()
             raise HTTPException(
