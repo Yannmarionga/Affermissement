@@ -1,15 +1,17 @@
+import asyncio
 import hashlib
 import hmac
 import os
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN
 from typing import Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine, text
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -40,7 +42,7 @@ AUTH_CODE_SECRET = os.getenv("AUTH_CODE_SECRET", "dev-secret-change-me")
 SEED_MARKER_PATH = "./.affermissement_blocs_seeded"
 
 # ---------------------------------------------------------------------------
-# Configuration PawaPay (Production)
+# Configuration PawaPay (Production) & Reversement Automatique
 # ---------------------------------------------------------------------------
 PAWAPAY_TOKEN = (
     os.getenv("PAWAPAY_API_KEY") or os.getenv("PAWAPAY_API_TOKEN") or ""
@@ -53,12 +55,23 @@ PAWAPAY_CALLBACK_URL = os.getenv(
     "https://affermissement-production.up.railway.app/api/webhooks/pawapay",
 ).strip()
 
+AUTO_PAYOUT_ENABLED = os.getenv("AUTO_PAYOUT_ENABLED", "true").lower() == "true"
+AUTO_PAYOUT_MIN_CDF = Decimal(os.getenv("AUTO_PAYOUT_MIN_CDF", "1000"))
+AUTO_PAYOUT_FEE_BUFFER_CDF = Decimal(os.getenv("AUTO_PAYOUT_FEE_BUFFER_CDF", "0"))
+AUTO_PAYOUT_LOCK = asyncio.Lock()
+
 OPERATEUR_TO_CORRESPONDENT = {
     "Airtel Money": "AIRTEL_COD",
+    "AIRTEL_COD": "AIRTEL_COD",
     "Orange Money": "ORANGE_COD",
+    "ORANGE_COD": "ORANGE_COD",
     "M-Pesa": "VODACOM_MPESA_COD",
+    "VODACOM_MPESA_COD": "VODACOM_MPESA_COD",
     "AfriMoney": "AFRICELL_COD",
+    "AFRICELL_COD": "AFRICELL_COD",
 }
+
+CORRIDORS_EN_INCIDENT = {"VODACOM_MPESA_COD"}
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +119,30 @@ class PaiementDB(Base):
     telephone_recepteur = Column(String(40), nullable=True)
     code_confirmation = Column(String(120), nullable=True)
     pawapay_deposit_id = Column(String(64), unique=True, nullable=True, index=True)
+    payout_id = Column(String(64), nullable=True, index=True)
     statut = Column(String(40), default="EN_ATTENTE", nullable=False)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class ReversementDB(Base):
+    __tablename__ = "reversements"
+
+    id = Column(Integer, primary_key=True, index=True)
+    payout_id = Column(String(64), unique=True, nullable=False, index=True)
+    reference_paiement_id = Column(Integer, unique=True, nullable=True, index=True)
+    bloc = Column(String(64), nullable=True, index=True)
+    telephone_recepteur = Column(String(40), nullable=False)
+    operateur = Column(String(64), nullable=False)
+    correspondent = Column(String(64), nullable=False)
+    montant = Column(String(64), nullable=False)
+    devise = Column(String(16), default="CDF", nullable=False)
+    statut = Column(String(40), default="SOUMIS", nullable=False)
+    pawapay_raw_status = Column(String(64), nullable=True)
+    failure_reason = Column(Text, nullable=True)
     created_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -226,6 +262,22 @@ def _extraire_montant_numerique(montant_str: str) -> str:
     return netto.split()[0] if netto else "0"
 
 
+def _mapper_statut_payout(raw_status: Optional[str]) -> str:
+    s = (raw_status or "").strip().upper()
+    if s in ("COMPLETED", "ACCEPTED", "SUCCESS", "SUCCEEDED"):
+        return "Validé"
+    if s in ("FAILED", "REJECTED", "CANCELLED", "EXPIRED"):
+        return "Échoué"
+    return "EN_ATTENTE"
+
+
+def _calculer_montant_net_payout(montant_depose: str) -> Decimal:
+    montant = Decimal(_extraire_montant_numerique(montant_depose))
+    return (montant - AUTO_PAYOUT_FEE_BUFFER_CDF).quantize(
+        Decimal("0.01"), rounding=ROUND_DOWN
+    )
+
+
 def _paiement_to_dict(p: PaiementDB) -> dict:
     return {
         "id": p.id,
@@ -242,9 +294,23 @@ def _paiement_to_dict(p: PaiementDB) -> dict:
         "code_confirmation": p.code_confirmation,
         "pawapay_deposit_id": p.pawapay_deposit_id,
         "deposit_id": p.pawapay_deposit_id,
+        "payout_id": p.payout_id,
         "statut": p.statut,
         "created_at": p.created_at.isoformat() if p.created_at else None,
     }
+
+
+def _assurer_colonnes_reversement() -> None:
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as conn:
+            cols = [row[1] for row in conn.execute(text("PRAGMA table_info(paiements)"))]
+            if "payout_id" not in cols:
+                conn.execute(text("ALTER TABLE paiements ADD COLUMN payout_id VARCHAR(64)"))
+    else:
+        with engine.begin() as conn:
+            conn.execute(
+                text("ALTER TABLE paiements ADD COLUMN IF NOT EXISTS payout_id VARCHAR(64)")
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +333,7 @@ def on_startup() -> None:
     global STARTUP_INIT_ERROR
     try:
         Base.metadata.create_all(bind=engine)
+        _assurer_colonnes_reversement()
         db = SessionLocal()
         try:
             _marquer_initialisation_terminee(db)
@@ -327,6 +394,28 @@ class PaiementCreate(BaseModel):
     devise: str = "CDF"
 
 
+class PayoutCreate(BaseModel):
+    montant: str = Field(..., min_length=1)
+    telephone_recepteur: str = Field(..., min_length=8)
+    operateur: str = Field(..., min_length=1)
+    devise: str = "CDF"
+    bloc: Optional[str] = None
+    reference_paiement_id: Optional[int] = None
+    forcer_vodacom: bool = False
+
+
+class PayoutResponse(BaseModel):
+    payout_id: str
+    statut: str
+    montant: str
+    devise: str
+    telephone_recepteur: str
+    operateur: str
+    correspondent: str
+    pawapay_raw_status: Optional[str] = None
+    failure_reason: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # Routes Santé, Blocs & Auth
 # ---------------------------------------------------------------------------
@@ -337,6 +426,8 @@ def health():
         "message": "Serveur Affermissement actif",
         "pawapay_configured": bool(PAWAPAY_TOKEN),
         "pawapay_base_url": PAWAPAY_BASE_URL,
+        "auto_payout_enabled": AUTO_PAYOUT_ENABLED,
+        "auto_payout_min_cdf": str(AUTO_PAYOUT_MIN_CDF),
         "database_configured": bool(RAW_DATABASE_URL),
         "startup_init_error": STARTUP_INIT_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -422,6 +513,216 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# Module Reversement Automatique PawaPay v2
+# ---------------------------------------------------------------------------
+async def _executer_payout(payload: PayoutCreate, db: Session) -> PayoutResponse:
+    if not PAWAPAY_TOKEN:
+        raise HTTPException(status_code=500, detail="PAWAPAY_API_KEY manquante")
+
+    operateur_clean = payload.operateur.strip()
+    correspondent = OPERATEUR_TO_CORRESPONDENT.get(operateur_clean)
+    if not correspondent:
+        raise HTTPException(status_code=400, detail=f"Opérateur non supporté: {operateur_clean}")
+
+    if correspondent in CORRIDORS_EN_INCIDENT and not payload.forcer_vodacom:
+        raise HTTPException(
+            status_code=409,
+            detail="Incident Vodacom RDC en cours sur PawaPay.",
+        )
+
+    if payload.reference_paiement_id is not None:
+        existant = (
+            db.query(ReversementDB)
+            .filter(ReversementDB.reference_paiement_id == payload.reference_paiement_id)
+            .first()
+        )
+        if existant:
+            return PayoutResponse(
+                payout_id=existant.payout_id,
+                statut=existant.statut,
+                montant=existant.montant,
+                devise=existant.devise,
+                telephone_recepteur=existant.telephone_recepteur,
+                operateur=existant.operateur,
+                correspondent=existant.correspondent,
+                pawapay_raw_status=existant.pawapay_raw_status,
+                failure_reason=existant.failure_reason,
+            )
+
+    montant = _extraire_montant_numerique(payload.montant)
+    devise = (payload.devise or "CDF").strip().upper()
+    telephone = _normaliser_telephone_rdc(payload.telephone_recepteur)
+    payout_id = str(uuid.uuid4())
+
+    body = {
+        "payoutId": payout_id,
+        "amount": montant,
+        "currency": devise,
+        "recipient": {
+            "type": "MMO",
+            "accountDetails": {
+                "phoneNumber": telephone,
+                "provider": correspondent,
+            },
+        },
+        "metadata": [
+            {"source": "affermissement_auto_payout"},
+            {"bloc": payload.bloc or ""},
+            {"reference_paiement_id": str(payload.reference_paiement_id or "")},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {PAWAPAY_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    if PAWAPAY_CALLBACK_URL:
+        headers["X-Callback-URL"] = PAWAPAY_CALLBACK_URL
+
+    async with httpx.AsyncClient(timeout=25) as client:
+        res = await client.post(f"{PAWAPAY_BASE_URL}/v2/payouts", headers=headers, json=body)
+
+    if res.status_code not in (200, 201, 202):
+        print("PAWAPAY_PAYOUT_ERR=", res.status_code, res.text, flush=True)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erreur PawaPay Payout ({res.status_code}): {res.text}",
+        )
+
+    data = res.json() if res.content else {}
+    raw_status = data.get("status") or "ACCEPTED"
+    statut = _mapper_statut_payout(raw_status)
+    failure_reason = (
+        data.get("failureReason", {}).get("failureMessage")
+        if isinstance(data.get("failureReason"), dict)
+        else None
+    )
+
+    row = ReversementDB(
+        payout_id=payout_id,
+        reference_paiement_id=payload.reference_paiement_id,
+        bloc=payload.bloc,
+        telephone_recepteur=telephone,
+        operateur=operateur_clean,
+        correspondent=correspondent,
+        montant=montant,
+        devise=devise,
+        statut=statut,
+        pawapay_raw_status=raw_status,
+        failure_reason=failure_reason,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    return PayoutResponse(
+        payout_id=row.payout_id,
+        statut=row.statut,
+        montant=row.montant,
+        devise=row.devise,
+        telephone_recepteur=row.telephone_recepteur,
+        operateur=row.operateur,
+        correspondent=row.correspondent,
+        pawapay_raw_status=row.pawapay_raw_status,
+        failure_reason=row.failure_reason,
+    )
+
+
+async def _declencher_payout_automatique_si_eligible(
+    db: Session,
+    paiement: PaiementDB,
+) -> Optional[str]:
+    if not AUTO_PAYOUT_ENABLED:
+        return None
+    if paiement.payout_id:
+        return paiement.payout_id
+
+    existant = (
+        db.query(ReversementDB)
+        .filter(ReversementDB.reference_paiement_id == paiement.id)
+        .first()
+    )
+    if existant:
+        paiement.payout_id = existant.payout_id
+        db.commit()
+        return existant.payout_id
+
+    if (paiement.devise or "CDF").strip().upper() != "CDF":
+        return None
+    if not paiement.telephone_recepteur:
+        return None
+
+    correspondent = OPERATEUR_TO_CORRESPONDENT.get((paiement.operateur or "").strip())
+    if not correspondent or correspondent in CORRIDORS_EN_INCIDENT:
+        return None
+
+    montant_net = _calculer_montant_net_payout(str(paiement.montant))
+    if montant_net <= 0 or montant_net < AUTO_PAYOUT_MIN_CDF:
+        return None
+
+    async with AUTO_PAYOUT_LOCK:
+        db.refresh(paiement)
+        if paiement.payout_id:
+            return paiement.payout_id
+
+        res = await _executer_payout(
+            PayoutCreate(
+                montant=str(montant_net),
+                telephone_recepteur=paiement.telephone_recepteur,
+                operateur=correspondent,
+                devise=paiement.devise or "CDF",
+                bloc=paiement.bloc,
+                reference_paiement_id=paiement.id,
+                forcer_vodacom=False,
+            ),
+            db,
+        )
+        paiement.payout_id = res.payout_id
+        db.commit()
+        return res.payout_id
+
+
+def _appliquer_webhook_payout(db: Session, payload: dict) -> None:
+    payout_id = payload.get("payoutId") or payload.get("id")
+    if not payout_id:
+        return
+    row = db.query(ReversementDB).filter(ReversementDB.payout_id == payout_id).first()
+    if not row:
+        return
+    raw_status = payload.get("status")
+    if raw_status:
+        row.pawapay_raw_status = raw_status
+        nouveau_statut = _mapper_statut_payout(raw_status)
+        if not (row.statut == "Validé" and nouveau_statut == "Échoué"):
+            row.statut = nouveau_statut
+    if isinstance(payload.get("failureReason"), dict):
+        row.failure_reason = payload["failureReason"].get("failureMessage")
+    db.commit()
+
+
+@app.post("/api/payouts", response_model=PayoutResponse, status_code=status.HTTP_201_CREATED)
+async def creer_payout(payload: PayoutCreate, db: Session = Depends(get_db)):
+    return await _executer_payout(payload, db)
+
+
+@app.get("/api/payouts/{payout_id}", response_model=PayoutResponse)
+async def consulter_payout(payout_id: str, db: Session = Depends(get_db)):
+    row = db.query(ReversementDB).filter(ReversementDB.payout_id == payout_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reversement introuvable")
+    return PayoutResponse(
+        payout_id=row.payout_id,
+        statut=row.statut,
+        montant=row.montant,
+        devise=row.devise,
+        telephone_recepteur=row.telephone_recepteur,
+        operateur=row.operateur,
+        correspondent=row.correspondent,
+        pawapay_raw_status=row.pawapay_raw_status,
+        failure_reason=row.failure_reason,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Routes Paiements, Statut & Webhook PawaPay
 # ---------------------------------------------------------------------------
 @app.get("/api/paiements/{bloc}")
@@ -463,10 +764,13 @@ async def statut_paiement(deposit_id: str, db: Session = Depends(get_db)):
                     (data.get("status") if isinstance(data, dict) else body.get("status"))
                     or ""
                 ).upper()
+                ancien_statut = paiement.statut
                 if raw_status in ("COMPLETED", "ACCEPTED"):
                     paiement.statut = "Validé"
                     db.commit()
                     db.refresh(paiement)
+                    if ancien_statut != "Validé":
+                        await _declencher_payout_automatique_si_eligible(db, paiement)
                 elif raw_status in ("FAILED", "REJECTED"):
                     paiement.statut = "Échoué"
                     db.commit()
@@ -567,7 +871,7 @@ async def creer_paiement(payload: PaiementCreate, db: Session = Depends(get_db))
 
 
 @app.patch("/api/paiements/{paiement_id}/statut")
-def mettre_a_jour_statut_paiement(
+async def mettre_a_jour_statut_paiement(
     paiement_id: int,
     statut: str,
     reference: Optional[str] = None,
@@ -576,11 +880,14 @@ def mettre_a_jour_statut_paiement(
     paiement = db.query(PaiementDB).filter(PaiementDB.id == paiement_id).first()
     if not paiement:
         raise HTTPException(status_code=404, detail="Paiement introuvable")
+    ancien_statut = paiement.statut
     paiement.statut = statut.strip()
     if reference:
         paiement.code_confirmation = reference.strip()
     db.commit()
     db.refresh(paiement)
+    if ancien_statut != "Validé" and paiement.statut == "Validé":
+        await _declencher_payout_automatique_si_eligible(db, paiement)
     return _paiement_to_dict(paiement)
 
 
@@ -600,27 +907,34 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
     refund_id = payload.get("refundId") or (
         data.get("refundId") if isinstance(data, dict) else None
     )
+    payout_id = payload.get("payoutId") or (
+        data.get("payoutId") if isinstance(data, dict) else None
+    )
     deposit_id = payload.get("depositId") or (
         data.get("depositId") if isinstance(data, dict) else None
     )
-    status = (
+    status_val = (
         payload.get("status")
         or (data.get("status") if isinstance(data, dict) else None)
         or ""
     ).strip().upper()
 
+    if payout_id and not deposit_id:
+        _appliquer_webhook_payout(db, payload)
+        return {"status": "received_payout", "payoutId": payout_id, "rawStatus": status_val}
+
     if checkout_id and not deposit_id:
         return {
             "status": "received_checkout",
             "checkoutId": checkout_id,
-            "rawStatus": status,
+            "rawStatus": status_val,
         }
 
     if refund_id and not deposit_id:
         return {
             "status": "received_refund",
             "refundId": refund_id,
-            "rawStatus": status,
+            "rawStatus": status_val,
         }
 
     if not deposit_id:
@@ -634,12 +948,24 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
     if not paiement:
         return {"status": "ignored", "depositId": deposit_id}
 
-    if status in ("COMPLETED", "ACCEPTED"):
+    ancien_statut = paiement.statut
+    if status_val in ("COMPLETED", "ACCEPTED"):
         paiement.statut = "Validé"
-    elif status in ("FAILED", "REJECTED"):
+    elif status_val in ("FAILED", "REJECTED"):
         paiement.statut = "Échoué"
-    elif status:
-        paiement.statut = status
+    elif status_val:
+        paiement.statut = status_val
 
     db.commit()
-    return {"status": "ok", "depositId": deposit_id, "statut": paiement.statut}
+    db.refresh(paiement)
+
+    auto_payout_id = None
+    if ancien_statut != "Validé" and paiement.statut == "Validé":
+        auto_payout_id = await _declencher_payout_automatique_si_eligible(db, paiement)
+
+    return {
+        "status": "ok",
+        "depositId": deposit_id,
+        "statut": paiement.statut,
+        "payout_id": auto_payout_id,
+    }
