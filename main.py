@@ -515,14 +515,73 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # Module Reversement Automatique PawaPay v2
 # ---------------------------------------------------------------------------
-async def _executer_payout(payload: PayoutCreate, db: Session) -> PayoutResponse:
-    if not PAWAPAY_TOKEN:
-        raise HTTPException(status_code=500, detail="PAWAPAY_API_KEY manquante")
+def _enregistrer_reversement_fallback(
+    db: Session,
+    payload: PayoutCreate,
+    payout_id: str,
+    telephone: str,
+    operateur_clean: str,
+    correspondent: str,
+    montant: str,
+    devise: str,
+    raw_status: str,
+    failure_reason: str,
+    statut_fallback: str = "Échoué",
+) -> PayoutResponse:
+    existant = (
+        db.query(ReversementDB)
+        .filter(ReversementDB.payout_id == payout_id)
+        .first()
+    )
+    if existant:
+        existant.statut = statut_fallback
+        existant.pawapay_raw_status = raw_status
+        existant.failure_reason = failure_reason
+        db.commit()
+        db.refresh(existant)
+        row = existant
+    else:
+        row = ReversementDB(
+            payout_id=payout_id,
+            reference_paiement_id=payload.reference_paiement_id,
+            bloc=payload.bloc,
+            telephone_recepteur=telephone,
+            operateur=operateur_clean,
+            correspondent=correspondent,
+            montant=montant,
+            devise=devise,
+            statut=statut_fallback,
+            pawapay_raw_status=raw_status,
+            failure_reason=failure_reason,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
 
+    return PayoutResponse(
+        payout_id=row.payout_id,
+        statut=row.statut,
+        montant=row.montant,
+        devise=row.devise,
+        telephone_recepteur=row.telephone_recepteur,
+        operateur=row.operateur,
+        correspondent=row.correspondent,
+        pawapay_raw_status=row.pawapay_raw_status,
+        failure_reason=row.failure_reason,
+    )
+
+
+async def _executer_payout(
+    payload: PayoutCreate,
+    db: Session,
+    raise_on_error: bool = True,
+) -> PayoutResponse:
     operateur_clean = payload.operateur.strip()
     correspondent = OPERATEUR_TO_CORRESPONDENT.get(operateur_clean)
     if not correspondent:
-        raise HTTPException(status_code=400, detail=f"Opérateur non supporté: {operateur_clean}")
+        raise HTTPException(
+            status_code=400, detail=f"Opérateur non supporté: {operateur_clean}"
+        )
 
     if correspondent in CORRIDORS_EN_INCIDENT and not payload.forcer_vodacom:
         raise HTTPException(
@@ -554,6 +613,23 @@ async def _executer_payout(payload: PayoutCreate, db: Session) -> PayoutResponse
     telephone = _normaliser_telephone_rdc(payload.telephone_recepteur)
     payout_id = str(uuid.uuid4())
 
+    if not PAWAPAY_TOKEN:
+        if raise_on_error:
+            raise HTTPException(status_code=500, detail="PAWAPAY_API_KEY manquante")
+        return _enregistrer_reversement_fallback(
+            db=db,
+            payload=payload,
+            payout_id=payout_id,
+            telephone=telephone,
+            operateur_clean=operateur_clean,
+            correspondent=correspondent,
+            montant=montant,
+            devise=devise,
+            raw_status="MISSING_TOKEN",
+            failure_reason="PAWAPAY_API_KEY manquante",
+            statut_fallback="EN_ATTENTE_ACTIVATION",
+        )
+
     body = {
         "payoutId": payout_id,
         "amount": montant,
@@ -578,14 +654,55 @@ async def _executer_payout(payload: PayoutCreate, db: Session) -> PayoutResponse
     if PAWAPAY_CALLBACK_URL:
         headers["X-Callback-URL"] = PAWAPAY_CALLBACK_URL
 
-    async with httpx.AsyncClient(timeout=25) as client:
-        res = await client.post(f"{PAWAPAY_BASE_URL}/v2/payouts", headers=headers, json=body)
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            res = await client.post(
+                f"{PAWAPAY_BASE_URL}/v2/payouts", headers=headers, json=body
+            )
+    except httpx.HTTPError as exc:
+        err_msg = f"Erreur réseau PawaPay Payout: {exc}"
+        print("PAWAPAY_PAYOUT_NET_ERR=", err_msg, flush=True)
+        if raise_on_error:
+            raise HTTPException(status_code=502, detail=err_msg)
+        return _enregistrer_reversement_fallback(
+            db=db,
+            payload=payload,
+            payout_id=payout_id,
+            telephone=telephone,
+            operateur_clean=operateur_clean,
+            correspondent=correspondent,
+            montant=montant,
+            devise=devise,
+            raw_status="NETWORK_ERROR",
+            failure_reason=err_msg[:1000],
+            statut_fallback="EN_ATTENTE_ACTIVATION",
+        )
 
     if res.status_code not in (200, 201, 202):
-        print("PAWAPAY_PAYOUT_ERR=", res.status_code, res.text, flush=True)
-        raise HTTPException(
-            status_code=502,
-            detail=f"Erreur PawaPay Payout ({res.status_code}): {res.text}",
+        err_text = res.text[:1000]
+        print("PAWAPAY_PAYOUT_ERR=", res.status_code, err_text, flush=True)
+        if raise_on_error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Erreur PawaPay Payout ({res.status_code}): {res.text}",
+            )
+        statut_fallback = (
+            "EN_ATTENTE_ACTIVATION"
+            if res.status_code == 403 and "PAYOUTS_NOT_ALLOWED" in err_text
+            else "Échoué"
+        )
+        return _enregistrer_reversement_fallback(
+            db=db,
+            payload=payload,
+            payout_id=payout_id,
+            telephone=telephone,
+            operateur_clean=operateur_clean,
+            correspondent=correspondent,
+            montant=montant,
+            devise=devise,
+            raw_status=f"HTTP_{res.status_code}",
+            failure_reason=err_text,
+            statut_fallback=statut_fallback,
         )
 
     data = res.json() if res.content else {}
@@ -664,21 +781,26 @@ async def _declencher_payout_automatique_si_eligible(
         if paiement.payout_id:
             return paiement.payout_id
 
-        res = await _executer_payout(
-            PayoutCreate(
-                montant=str(montant_net),
-                telephone_recepteur=paiement.telephone_recepteur,
-                operateur=correspondent,
-                devise=paiement.devise or "CDF",
-                bloc=paiement.bloc,
-                reference_paiement_id=paiement.id,
-                forcer_vodacom=False,
-            ),
-            db,
-        )
-        paiement.payout_id = res.payout_id
-        db.commit()
-        return res.payout_id
+        try:
+            res = await _executer_payout(
+                PayoutCreate(
+                    montant=str(montant_net),
+                    telephone_recepteur=paiement.telephone_recepteur,
+                    operateur=correspondent,
+                    devise=paiement.devise or "CDF",
+                    bloc=paiement.bloc,
+                    reference_paiement_id=paiement.id,
+                    forcer_vodacom=False,
+                ),
+                db,
+                raise_on_error=False,
+            )
+            paiement.payout_id = res.payout_id
+            db.commit()
+            return res.payout_id
+        except Exception as exc:
+            print("AUTO_PAYOUT_ERR=", exc, flush=True)
+            return None
 
 
 def _appliquer_webhook_payout(db: Session, payload: dict) -> None:
@@ -701,7 +823,7 @@ def _appliquer_webhook_payout(db: Session, payload: dict) -> None:
 
 @app.post("/api/payouts", response_model=PayoutResponse, status_code=status.HTTP_201_CREATED)
 async def creer_payout(payload: PayoutCreate, db: Session = Depends(get_db)):
-    return await _executer_payout(payload, db)
+    return await _executer_payout(payload, db, raise_on_error=True)
 
 
 @app.get("/api/payouts/{payout_id}", response_model=PayoutResponse)
@@ -893,7 +1015,11 @@ async def mettre_a_jour_statut_paiement(
 
 @app.post("/api/webhooks/pawapay")
 async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
-    data = await request.json()
+    try:
+        data = await request.json()
+    except Exception:
+        return {"status": "ignored", "reason": "invalid_json"}
+
     print("PAWAPAY_WEBHOOK_BODY=", data, flush=True)
 
     payload = (
@@ -921,7 +1047,11 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
 
     if payout_id and not deposit_id:
         _appliquer_webhook_payout(db, payload)
-        return {"status": "received_payout", "payoutId": payout_id, "rawStatus": status_val}
+        return {
+            "status": "received_payout",
+            "payoutId": payout_id,
+            "rawStatus": status_val,
+        }
 
     if checkout_id and not deposit_id:
         return {
@@ -938,7 +1068,7 @@ async def webhook_pawapay(request: Request, db: Session = Depends(get_db)):
         }
 
     if not deposit_id:
-        raise HTTPException(status_code=400, detail="depositId manquant")
+        return {"status": "ignored", "reason": "missing_deposit_id"}
 
     paiement = (
         db.query(PaiementDB)
